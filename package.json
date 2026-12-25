@@ -1,0 +1,35 @@
+{
+  "name": "douyin-creator-mcp",
+  "version": "1.0.0",
+  "description": "Standalone local Douyin Creator Center automation hub and MCP server (stdio + Streamable HTTP) powered by Node.js 24 built-ins and EGO Browser.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/a16797/douyin-creator-mcp.git"
+  },
+  "homepage": "https://github.com/a16797/douyin-creator-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/a16797/douyin-creator-mcp/issues"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "douyin-mcp": "./bin/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --no-warnings --test test/*.test.mjs",
+    "start": "node --no-warnings bin/cli.mjs serve",
+    "mcp": "node --no-warnings bin/cli.mjs mcp",
+    "init": "node --no-warnings bin/cli.mjs init"
+  },
+  "keywords": [
+    "douyin",
+    "creator",
+    "mcp",
+    "model-context-protocol",
+    "ego-browser",
+    "automation"
+  ]
+}

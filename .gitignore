@@ -1,0 +1,12 @@
+data/
+config.json
+accounts.json
+credential.json
+publish_pause.json
+*.sqlite*
+*.lock*
+*.log
+*.pid
+publish-runs/
+node_modules/
+.DS_Store

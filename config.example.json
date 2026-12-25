@@ -1,0 +1,46 @@
+{
+  "workDir": "~/.douyin-creator-mcp",
+  "timezone": "Asia/Shanghai",
+  "browser": {
+    "engine": "ego",
+    "egoBin": "ego-browser",
+    "requestTimeoutMs": 15000,
+    "budgetMs": 50000,
+    "subprocessTimeoutMs": 120000
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 3200,
+    "sessionTtlMs": 21600000,
+    "maxSessions": 256,
+    "vcatCompat": false
+  },
+  "publish": {
+    "maxConcurrency": 1,
+    "pollMs": 3000,
+    "warmChunkSize": 1,
+    "minIntervalSec": 60,
+    "intervalJitterSec": 15,
+    "interleaveAccounts": true,
+    "maxRetries": 2,
+    "retryDelaySec": 60,
+    "retryBackoffFactor": 2,
+    "pauseAfterFailures": 3,
+    "egoBaseTimeoutSec": 180,
+    "egoPerItemTimeoutSec": 180,
+    "progressPollMs": 250,
+    "cartDailyMaxDefault": 10
+  },
+  "sync": {
+    "defaultLimit": 40,
+    "settleMinutes": 10
+  },
+  "visibility": {
+    "allowCartHideDefault": false
+  },
+  "comments": {
+    "defaultLimitPerPost": 20,
+    "maxPostsPerAccount": 20,
+    "batchIntervalSec": 30
+  }
+}
