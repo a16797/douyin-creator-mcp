@@ -166,7 +166,10 @@ export function priceMatchesExpected(modalText, expectedPrice) {
   const target = Number(expectedPrice);
   if (!Number.isFinite(target) || target <= 0) return false;
   const match = String(modalText || "").match(/售价\s*[¥￥]\s*(\d+(?:\.\d{1,2})?)(?![\d.])/);
-  return match !== null && Number(match[1]) === target;
+  if (match === null) return false;
+  // Douyin's edit modal sometimes displays at most 1 decimal place (e.g., ¥11.99 rendered as ¥12);
+  // accept 1-decimal rounding when the modal omits the 2nd decimal, and keep exact match when 2 decimals are shown.
+  return Number(match[1]) === target || (!/\.\d{2}$/.test(match[1]) && Number(match[1]) === Math.round(target * 10) / 10);
 }
 
 /** Quote 15-22 digit integer IDs before `JSON.parse` to prevent IEEE-754 precision truncation. */
@@ -1267,6 +1270,21 @@ export function domCoverDialogGone() {
   });
 }
 
+/** True when cover dialog is closed and both vertical & horizontal slots are already applied (no「选择封面」left). */
+export function domCoversApplied() {
+  const vis = (e) => {
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  if ([...document.querySelectorAll('[role="dialog"]')].some((d) => vis(d) && /竖封面|横封面/.test(d.innerText || ""))) {
+    return false;
+  }
+  const texts = [...document.querySelectorAll("button, div, span, label, p, li")]
+    .filter(vis)
+    .map((e) => (e.innerText || "").trim());
+  return !texts.includes("选择封面") && texts.includes("竖封面3:4") && texts.includes("横封面4:3");
+}
+
 /** Mark the cover dialog's close/cancel button (never「完成」). */
 export function domMarkCoverDialogClose() {
   document.querySelectorAll("[data-dy-cover-close]").forEach((e) => e.removeAttribute("data-dy-cover-close"));
@@ -1387,7 +1405,7 @@ function domCartResponseSeen() {
   });
 }
 
-function domCartAddedReady(expectedShort) {
+export function domCartAddedReady(expectedShort) {
   const body = document.body?.innerText || "";
   if (/编辑商品|商品短标题|完成编辑/.test(body)) {
     const vis = [...document.querySelectorAll("[class*='modal'], [role='dialog']")].some((m) => {
@@ -2107,6 +2125,8 @@ async function openVerticalCoverOn(page) {
   await page.waitForFunction(domCoverDialogHas, "竖封面预览", { timeout: 10000 });
 }
 
+const COVER_NOT_CLOSED = "封面弹窗点击「完成」后未关闭";
+
 /**
  * Upload custom vertical (+ optional horizontal) cover using dual-input-safe `domMarkCoverUploadInput`
  * and responsive wait for「完成」to leave `semi-button-disabled`.
@@ -2146,7 +2166,7 @@ export async function uploadCustomCoversOn(
         () => true,
         () => false,
       );
-      if (!closed) throw new Error("封面弹窗点击「完成」后未关闭");
+      if (!closed) throw new Error(COVER_NOT_CLOSED);
     }
     await page
       .waitForFunction(() => document.body.innerText.includes("封面检测通过"), undefined, { timeout: 35000 })
@@ -2154,6 +2174,18 @@ export async function uploadCustomCoversOn(
     return { ok: true };
   } catch (error) {
     await closeCoverDialogOn(page).catch(() => false);
+    // Under heavy host load the cover modal can close slowly even though both covers were already saved;
+    // retrying would fail because「选择封面」is gone, so accept if both slots are confirmed applied.
+    if (
+      error?.message === COVER_NOT_CLOSED &&
+      horizontalPath &&
+      (await page.waitForFunction(domCoversApplied, undefined, { timeout: 8000 }).then(
+        () => true,
+        () => false,
+      ))
+    ) {
+      return { ok: true, diag: { slowClose: true } };
+    }
     return { ok: false, reason: String(error?.message || error) };
   }
 }
@@ -2300,6 +2332,87 @@ export async function findShortTitleInputOn(page, { attempts = 4, waitMs = 600 }
     await page.waitForTimeout(waitMs);
   }
   return null;
+}
+
+/**
+ * Click「完成编辑」and verify that「已添加商品(1)」plus the short title appear on the form.
+ * - Retries clicking once while the edit modal remains open without a permanent block/closed toast.
+ * - Sets `canReadd: true` if the modal dismissed without saving and the link input is still visible,
+ *   allowing the caller to re-paste the same commission-locked link once instead of failing bare.
+ */
+export async function confirmCartShortTitleOn(
+  page,
+  shortTitle,
+  { confirmTimeoutMs = 10000, modalRetries = 1, retryDelayMs = 800 } = {},
+) {
+  const attempts = [];
+  for (let tryIdx = 0; tryIdx <= modalRetries; tryIdx += 1) {
+    const click = await clickTextRobust(page, "完成编辑", { label: "Confirm cart short title" });
+    const ready = await page
+      .waitForFunction(domCartAddedReady, shortTitle, { timeout: confirmTimeoutMs })
+      .then(() => true, () => false);
+    if (ready) {
+      attempts.push({ tryIdx, click: click.via, ready: true });
+      return { ok: true, blocked: false, closed: false, modalOpen: false, canReadd: false, attempts };
+    }
+    const snap = await page
+      .evaluate(domCartSnapshot)
+      .catch(() => ({ hasEditModal: false, modalText: "", toastTexts: [], dialogTexts: [] }));
+    const msgBundle = [...(snap.toastTexts || []), ...(snap.dialogTexts || [])].join(" | ");
+    const blocked = CART_BLOCKED_RE.test(msgBundle);
+    const closed = PRODUCT_CLOSED_RE.test(msgBundle);
+    const savedNow = Boolean(await page.evaluate(domCartAddedReady, shortTitle).catch(() => false));
+    attempts.push({
+      tryIdx,
+      click: click.via,
+      ready: savedNow,
+      hasEditModal: snap.hasEditModal,
+      blocked,
+      closed,
+      toastTexts: snap.toastTexts,
+      dialogTexts: snap.dialogTexts,
+    });
+    if (savedNow) {
+      return { ok: true, blocked: false, closed: false, modalOpen: false, canReadd: false, attempts };
+    }
+    if (blocked) {
+      return {
+        ok: false,
+        blocked: true,
+        closed: false,
+        modalOpen: Boolean(snap.hasEditModal),
+        canReadd: false,
+        snap,
+        attempts,
+      };
+    }
+    if (closed) {
+      return {
+        ok: false,
+        blocked: false,
+        closed: true,
+        modalOpen: Boolean(snap.hasEditModal),
+        canReadd: false,
+        snap,
+        attempts,
+      };
+    }
+    if (snap.hasEditModal && tryIdx < modalRetries) {
+      if (retryDelayMs) await waitPage(page, retryDelayMs);
+      continue;
+    }
+    const canReadd = !snap.hasEditModal && Boolean(await page.evaluate(domHasCartInput).catch(() => false));
+    return {
+      ok: false,
+      blocked: false,
+      closed: false,
+      modalOpen: Boolean(snap.hasEditModal),
+      canReadd,
+      snap,
+      attempts,
+    };
+  }
+  return { ok: false, blocked: false, closed: false, modalOpen: true, canReadd: false, attempts };
 }
 
 /**
@@ -2929,81 +3042,117 @@ export async function fillAndVerifyCartFormOn(
       };
     }
 
-    const linkRes = await addProductLinkOn(page, productUrlCandidates(item));
-    if (!linkRes.ok) {
-      if (linkRes.blocked) {
+    const cartCandidates = productUrlCandidates(item);
+    for (let cartTry = 0; cartTry <= 1; cartTry += 1) {
+      const linkRes = await addProductLinkOn(page, cartCandidates);
+      if (!linkRes.ok) {
+        if (linkRes.blocked) {
+          return {
+            ok: false,
+            touchedUpload: true,
+            result: await failItem("抖音拒绝添加商品（挂车上限/橱窗/权限）", "cart_blocked", {
+              status: "CART_BLOCKED",
+              cartAttempts: linkRes.attempts,
+            }),
+          };
+        }
+        if (linkRes.closed) {
+          return {
+            ok: false,
+            touchedUpload: true,
+            result: await failItem("商品已下架或关闭推广", "cart_product_closed", {
+              status: "PRODUCT_CLOSED",
+              cartAttempts: linkRes.attempts,
+            }),
+          };
+        }
         return {
           ok: false,
           touchedUpload: true,
-          result: await failItem("抖音拒绝添加商品（挂车上限/橱窗/权限）", "cart_blocked", {
-            status: "CART_BLOCKED",
+          result: await failItem("添加商品链接后未弹出「编辑商品」", "cart_add_link", {
             cartAttempts: linkRes.attempts,
           }),
         };
       }
-      if (linkRes.closed) {
+
+      cartUrl = linkRes.url;
+      const modalText = linkRes.snap.modalText || "";
+      const kwList = item.productKeywords || [];
+      const kwOk = kwList.length === 0 || kwList.some((kw) => modalText.includes(kw));
+      const priceOmitted = isExpectedPriceOmitted(item.expectedPrice);
+      const priceOk =
+        priceOmitted ||
+        priceMatchesExpected(modalText, item.expectedPrice) ||
+        tierPriceMatches(modalText, item);
+
+      if (!kwOk || !priceOk) {
+        const why = `购物车商品或售价核对不通过 (expected ¥${item.expectedPrice ?? "N/A"})`;
         return {
           ok: false,
           touchedUpload: true,
-          result: await failItem("商品已下架或关闭推广", "cart_product_closed", {
-            status: "PRODUCT_CLOSED",
-            cartAttempts: linkRes.attempts,
+          result: handOffPriceMismatch
+            ? await handOffItem(why, "cart_price_mismatch", { modalText, cartUrl })
+            : await failItem(
+                `${why}，页面显示：${modalText.replace(/\s+/g, " ").slice(0, 120)}`,
+                "cart_price_mismatch",
+                { status: "CART_PRICE_MISMATCH", modalText, cartUrl },
+              ),
+        };
+      }
+
+      const shortSel = await findShortTitleInputOn(page);
+      if (!shortSel) {
+        return {
+          ok: false,
+          touchedUpload: true,
+          result: await failItem("未找到商品短标题输入框", "cart_short_title_missing"),
+        };
+      }
+
+      await page.fill(shortSel, item.shortTitle);
+      await page.waitForTimeout(200);
+
+      // Arm CDP before clicking「完成编辑」to passively capture shop_draft_id from shop/draft/update
+      const shopCdpArm = await armPublishNetworkCaptureOn(page);
+      const confirmRes = await confirmCartShortTitleOn(page, item.shortTitle);
+      if (confirmRes.ok) {
+        if (shopCdpArm.ok) {
+          const sd = await collectShopDraftIdOn(page, { timeoutMs: 1200, pollMs: 100 });
+          if (sd.captured && sd.shopDraftId) capturedShopDraftId = sd.shopDraftId;
+        }
+        break;
+      }
+      if (confirmRes.blocked) {
+        return {
+          ok: false,
+          touchedUpload: true,
+          result: await failItem("抖音拒绝保存商品（挂车上限/橱窗/权限）", "cart_blocked", {
+            status: "CART_BLOCKED",
+            cartConfirm: confirmRes,
           }),
         };
+      }
+      if (confirmRes.closed) {
+        return {
+          ok: false,
+          touchedUpload: true,
+          result: await failItem("保存商品时提示商品已下架或关闭推广", "cart_product_closed", {
+            status: "PRODUCT_CLOSED",
+            cartConfirm: confirmRes,
+          }),
+        };
+      }
+      if (confirmRes.canReadd && cartTry === 0) {
+        await waitPage(page, 1200);
+        continue;
       }
       return {
         ok: false,
         touchedUpload: true,
-        result: await failItem("添加商品链接后未弹出「编辑商品」", "cart_add_link", {
-          cartAttempts: linkRes.attempts,
+        result: await failItem("点击「完成编辑」后购物车未保存成功", "cart_confirm_failed", {
+          cartConfirm: confirmRes,
         }),
       };
-    }
-
-    cartUrl = linkRes.url;
-    const modalText = linkRes.snap.modalText || "";
-    const kwList = item.productKeywords || [];
-    const kwOk = kwList.length === 0 || kwList.some((kw) => modalText.includes(kw));
-    const priceOmitted = isExpectedPriceOmitted(item.expectedPrice);
-    const priceOk =
-      priceOmitted ||
-      priceMatchesExpected(modalText, item.expectedPrice) ||
-      tierPriceMatches(modalText, item);
-
-    if (!kwOk || !priceOk) {
-      const why = `购物车商品或售价核对不通过 (expected ¥${item.expectedPrice ?? "N/A"})`;
-      return {
-        ok: false,
-        touchedUpload: true,
-        result: handOffPriceMismatch
-          ? await handOffItem(why, "cart_price_mismatch", { modalText, cartUrl })
-          : await failItem(
-              `${why}，页面显示：${modalText.replace(/\s+/g, " ").slice(0, 120)}`,
-              "cart_price_mismatch",
-              { status: "CART_PRICE_MISMATCH", modalText, cartUrl },
-            ),
-      };
-    }
-
-    const shortSel = await findShortTitleInputOn(page);
-    if (!shortSel) {
-      return {
-        ok: false,
-        touchedUpload: true,
-        result: await failItem("未找到商品短标题输入框", "cart_short_title_missing"),
-      };
-    }
-
-    await page.fill(shortSel, item.shortTitle);
-    await page.waitForTimeout(200);
-
-    // Arm CDP before clicking「完成编辑」to passively capture shop_draft_id from shop/draft/update
-    const shopCdpArm = await armPublishNetworkCaptureOn(page);
-    await clickTextRobust(page, "完成编辑", { label: "Confirm cart short title" });
-    await page.waitForFunction(domCartAddedReady, item.shortTitle, { timeout: 10000 }).catch(() => {});
-    if (shopCdpArm.ok) {
-      const sd = await collectShopDraftIdOn(page, { timeoutMs: 1200, pollMs: 100 });
-      if (sd.captured && sd.shopDraftId) capturedShopDraftId = sd.shopDraftId;
     }
   }
 

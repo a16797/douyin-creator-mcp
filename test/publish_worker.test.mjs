@@ -17,8 +17,14 @@ import { DEFAULT_CONFIG, createKeyedMutex, readPublishPause } from "../src/confi
 import { openDb } from "../src/db.mjs";
 import {
   addProductLinkOn,
+  confirmCartShortTitleOn,
+  domCartAddedReady,
+  domCoverDialogGone,
+  domCoversApplied,
   inPageClearDouyinOverlays,
+  priceMatchesExpected,
   tierPriceMatches,
+  uploadCustomCoversOn,
   waitForVideoUploadReadyOn,
 } from "../src/ego/publisher.mjs";
 import { createAccountService } from "../src/services/account_service.mjs";
@@ -870,6 +876,103 @@ test("publisher fixes: tierPriceMatches, hide:.semi-portal, waitForVideoUploadRe
   assert.equal(cartRes.ok, true);
   assert.equal(cartRes.attempts.length, 2);
   assert.equal(cartRes.attempts[0].transient, true);
+});
+
+test("publisher fixes (batch 2): 1-decimal price rounding, slow-closing cover recovery & confirmCartShortTitleOn retry", async () => {
+  // 1. priceMatchesExpected accepts 1-decimal modal rounding (¥11.99 -> ¥12) while staying strict on 2-decimal displays
+  assert.equal(priceMatchesExpected("每单赚¥1.9售价¥12 取消完成编辑", "11.99"), true);
+  assert.equal(priceMatchesExpected("售价¥9.9", "9.90"), true);
+  for (const [shown, want] of [
+    ["¥12", 11.9],
+    ["¥11.9", 11.99],
+    ["¥12.00", 11.99],
+    ["¥13", 11.99],
+    ["¥12.1", 11.99],
+  ]) {
+    assert.equal(priceMatchesExpected(`售价${shown}`, want), false, `${shown} vs ${want}`);
+  }
+  assert.equal(
+    tierPriceMatches("编辑商品 售价¥12 起", { expectedPrice: "19.99", tierPrices: [11.99, 19.99] }),
+    true,
+  );
+
+  // 2. uploadCustomCoversOn recovers when cover dialog closes slowly but both covers are already applied
+  const runSlowCoverCase = async (applied) => {
+    const mockPage = {
+      async click() {},
+      async setInputFiles() {},
+      async waitForTimeout() {},
+      async evaluate() { return null; },
+      async waitForFunction(fn) {
+        if (fn === domCoverDialogGone) throw new Error("timeout");
+        if (fn === domCoversApplied) {
+          if (applied) return true;
+          throw new Error("covers not applied");
+        }
+        return true;
+      },
+    };
+    return uploadCustomCoversOn(mockPage, "v.jpg", "h.jpg", { doneTimeoutMs: 20, settleMs: 0 });
+  };
+  const slowOk = await runSlowCoverCase(true);
+  assert.equal(slowOk.ok, true);
+  assert.equal(slowOk.diag?.slowClose, true);
+  const slowFail = await runSlowCoverCase(false);
+  assert.equal(slowFail.ok, false);
+
+  // 3. confirmCartShortTitleOn: in-modal retry, vanished-modal canReadd flag, and blocked fast-fail
+  let wfTry = 0;
+  const modalRetryPage = {
+    async click() {},
+    async waitForTimeout() {},
+    async waitForFunction(fn) {
+      if (fn === domCartAddedReady) {
+        wfTry += 1;
+        if (wfTry === 1) throw new Error("timeout");
+        return true;
+      }
+      return true;
+    },
+    async evaluate(fn) {
+      if (fn.name === "domCartSnapshot") return { hasEditModal: true, modalText: "编辑商品", toastTexts: ["请重试"], dialogTexts: [] };
+      if (fn === domCartAddedReady) return false;
+      return false;
+    },
+  };
+  const cRetry = await confirmCartShortTitleOn(modalRetryPage, "视频同款示例", { confirmTimeoutMs: 20, modalRetries: 1, retryDelayMs: 0 });
+  assert.equal(cRetry.ok, true);
+  assert.equal(cRetry.attempts.length, 2);
+
+  const vanishedModalPage = {
+    async click() {},
+    async waitForTimeout() {},
+    async waitForFunction() { throw new Error("timeout"); },
+    async evaluate(fn) {
+      if (fn.name === "domCartSnapshot") return { hasEditModal: false, modalText: "", toastTexts: [], dialogTexts: [] };
+      if (fn === domCartAddedReady) return false;
+      if (fn.name === "domHasCartInput") return true;
+      return false;
+    },
+  };
+  const cVanish = await confirmCartShortTitleOn(vanishedModalPage, "视频同款示例", { confirmTimeoutMs: 20, modalRetries: 1, retryDelayMs: 0 });
+  assert.equal(cVanish.ok, false);
+  assert.equal(cVanish.canReadd, true);
+  assert.equal(cVanish.attempts.length, 1);
+
+  const blockedModalPage = {
+    async click() {},
+    async waitForTimeout() {},
+    async waitForFunction() { throw new Error("timeout"); },
+    async evaluate(fn) {
+      if (fn.name === "domCartSnapshot") return { hasEditModal: false, modalText: "", toastTexts: ["今日添加商品已达上限"], dialogTexts: [] };
+      if (fn === domCartAddedReady) return false;
+      return false;
+    },
+  };
+  const cBlocked = await confirmCartShortTitleOn(blockedModalPage, "视频同款示例", { confirmTimeoutMs: 20, modalRetries: 1, retryDelayMs: 0 });
+  assert.equal(cBlocked.ok, false);
+  assert.equal(cBlocked.blocked, true);
+  assert.equal(cBlocked.canReadd, false);
 });
 
 test("publish_worker: 3-bucket safe auto-retry with backoff, permanent errors skip breaker, and circuit breaker trips & resumes", async () => {
