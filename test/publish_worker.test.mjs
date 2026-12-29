@@ -19,8 +19,10 @@ import {
   addProductLinkOn,
   confirmCartShortTitleOn,
   domCartAddedReady,
+  domCoverCheckDone,
   domCoverDialogGone,
   domCoversApplied,
+  domSnapshotList,
   inPageClearDouyinOverlays,
   priceMatchesExpected,
   tierPriceMatches,
@@ -33,6 +35,7 @@ import {
   classifyPublishOutcome,
   createPublishWorker,
   mapTaskToEgoItem,
+  pruneOldPublishRuns,
 } from "../src/services/publish_worker.mjs";
 
 const UID_A = "100000000001";
@@ -1176,4 +1179,104 @@ test("publish_worker: maxConcurrency=2 runs distinct accounts concurrently while
     assert.equal(db.getPublishTask(tA2.localId).status, "发布成功");
     assert.equal(db.getPublishTask(tB1.localId).status, "发布成功");
   });
+});
+
+test("3-day audit fixes: vertical-only cover slow-close & fast check, footer empty search, and publish-runs pruning", async () => {
+  // 1. uploadCustomCoversOn recovers on slow-closing dialog for vertical-only uploads (horizontalPath=null)
+  const slowVertPage = {
+    async click() {},
+    async setInputFiles() {},
+    async waitForTimeout() {},
+    async evaluate() { return null; },
+    async waitForFunction(fn) {
+      if (fn === domCoverDialogGone) throw new Error("timeout");
+      if (fn === domCoversApplied) return true;
+      return true;
+    },
+  };
+  const slowVertRes = await uploadCustomCoversOn(slowVertPage, "v.jpg", null, { doneTimeoutMs: 20, settleMs: 0 });
+  assert.equal(slowVertRes.ok, true);
+  assert.equal(slowVertRes.diag?.slowClose, true);
+
+  // 2. domCoverCheckDone returns true immediately for vertical-only uploads with '横封面缺失', stays strict for dual covers
+  const box = (w = 1) => ({ getBoundingClientRect: () => ({ width: w, height: w }) });
+  const evalCheck = ({ body, slots, hasHorizontal }) => {
+    const prev = globalThis.document;
+    globalThis.document = {
+      body: { innerText: body },
+      querySelectorAll: (sel) => (sel.startsWith("button, div") ? slots.map((t) => ({ ...box(), innerText: t })) : []),
+    };
+    try { return domCoverCheckDone(hasHorizontal); } finally { globalThis.document = prev; }
+  };
+  assert.equal(evalCheck({ body: "作品未见异常\n封面优化建议 共1条\n横封面缺失\n重新检测", slots: ["竖封面3:4", "横封面4:3"], hasHorizontal: false }), true);
+  assert.equal(evalCheck({ body: "封面检测中50%\n横封面缺失", slots: ["竖封面3:4", "横封面4:3"], hasHorizontal: false }), false);
+  assert.equal(evalCheck({ body: "作品未见异常\n横封面缺失", slots: ["竖封面3:4", "横封面4:3"], hasHorizontal: true }), false);
+  assert.equal(evalCheck({ body: "封面检测通过", slots: ["竖封面3:4", "横封面4:3"], hasHorizontal: true }), true);
+
+  // 3. domSnapshotList does not treat footer empty-search notice as footerLoading
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const emptyFooter = {
+    innerText: "没有“示例标题”相关作品",
+    getBoundingClientRect: () => ({ width: 200, height: 24 }),
+    contains: (el) => el === emptyFooter,
+  };
+  globalThis.document = {
+    body: { innerText: "作品（12）\n没有“示例标题”相关作品" },
+    querySelector: (sel) => (sel.includes("搜索") ? { value: "示例标题" } : null),
+    querySelectorAll: (sel) => {
+      if (sel.includes("footer")) return [emptyFooter];
+      if (sel.includes("loading")) return [emptyFooter];
+      return [];
+    },
+  };
+  globalThis.location = { href: "https://creator.douyin.com/creator-micro/content/manage", pathname: "/creator-micro/content/manage" };
+  try {
+    const snap = domSnapshotList();
+    assert.equal(snap.footerLoading, false);
+    assert.equal(snap.loading, false);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.location = prevLoc;
+  }
+
+  // 4. pruneOldPublishRuns removes expired dirs while preserving recent, min-kept, active, and protected-sentinel dirs
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "douyin-mcp-prune-"));
+  try {
+    const runsDir = path.join(tmpDir, "publish-runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const nowMs = Date.parse("2026-12-28T20:00:00Z");
+    const dayMs = 24 * 3600 * 1000;
+    const mk = (name, ageDays, sentinelLid = null) => {
+      const p = path.join(runsDir, name);
+      fs.mkdirSync(p, { recursive: true });
+      if (sentinelLid) {
+        const sub = path.join(p, sentinelLid);
+        fs.mkdirSync(sub, { recursive: true });
+        fs.writeFileSync(path.join(sub, "submitting-sentinel.json"), "{}", "utf8");
+      }
+      const dt = new Date(nowMs - ageDays * dayMs);
+      fs.utimesSync(p, dt, dt);
+    };
+    mk("r-recent", 1);
+    mk("r-keep-min", 9);
+    mk("r-active", 11);
+    mk("r-protected", 13, "task-unknown-1");
+    mk("r-expired-a", 12);
+    mk("r-expired-b", 15, "task-done-1");
+
+    const pr = pruneOldPublishRuns(runsDir, {
+      retentionDays: 7,
+      keepMinDirs: 2,
+      protectedLocalIds: new Set(["task-unknown-1"]),
+      activeDirNames: new Set(["r-active"]),
+      nowMs,
+    });
+    assert.equal(pr.scanned, 6);
+    assert.equal(pr.removed, 2);
+    assert.equal(pr.skippedProtected, 1);
+    assert.deepEqual(fs.readdirSync(runsDir).sort(), ["r-active", "r-keep-min", "r-protected", "r-recent"]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

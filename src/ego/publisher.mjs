@@ -922,7 +922,13 @@ export function domSnapshotList() {
     const r = typeof sp.getBoundingClientRect === "function" ? sp.getBoundingClientRect() : { width: 0, height: 0 };
     if (!(r.width > 0 && r.height > 0)) continue;
     if (inFooter(sp)) {
-      if ((sp.innerText || "").trim() !== "没有更多作品") footerLoading = true;
+      if (
+        !/^(?:没有更多作品|没有[“"][^\n]+[”"]相关作品|暂无相关|暂无搜索|没有找到|暂无作品|暂无数据)/.test(
+          (sp.innerText || "").trim(),
+        )
+      ) {
+        footerLoading = true;
+      }
     } else {
       searchLoading = true;
     }
@@ -1283,6 +1289,30 @@ export function domCoversApplied() {
     .filter(vis)
     .map((e) => (e.innerText || "").trim());
   return !texts.includes("选择封面") && texts.includes("竖封面3:4") && texts.includes("横封面4:3");
+}
+
+/**
+ * Self-contained browser predicate for post-cover-save check completion.
+ * Dual-cover uploads wait for「封面检测通过」; vertical-only uploads always show「横封面缺失」
+ * in Douyin's sidebar and never display「封面检测通过」, so proceed once both slots are applied
+ * and detection is no longer in progress (avoiding a 35s dead timeout on every vertical-only video).
+ */
+export function domCoverCheckDone(hasHorizontal = false) {
+  const body = document.body?.innerText || "";
+  if (body.includes("封面检测通过")) return true;
+  if (hasHorizontal) return false;
+  const vis = (e) => {
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  if ([...document.querySelectorAll('[role="dialog"]')].some((d) => vis(d) && /竖封面|横封面/.test(d.innerText || ""))) {
+    return false;
+  }
+  const texts = [...document.querySelectorAll("button, div, span, label, p, li")]
+    .filter(vis)
+    .map((e) => (e.innerText || "").trim());
+  const applied = !texts.includes("选择封面") && texts.includes("竖封面3:4") && texts.includes("横封面4:3");
+  return applied && !/封面检测中|检测中[0-9]/.test(body) && /封面优化建议|横封面缺失|作品未见异常|重新检测/.test(body);
 }
 
 /** Mark the cover dialog's close/cancel button (never「完成」). */
@@ -2169,16 +2199,15 @@ export async function uploadCustomCoversOn(
       if (!closed) throw new Error(COVER_NOT_CLOSED);
     }
     await page
-      .waitForFunction(() => document.body.innerText.includes("封面检测通过"), undefined, { timeout: 35000 })
+      .waitForFunction(domCoverCheckDone, Boolean(horizontalPath), { timeout: horizontalPath ? 35000 : 12000 })
       .catch(() => {});
     return { ok: true };
   } catch (error) {
     await closeCoverDialogOn(page).catch(() => false);
-    // Under heavy host load the cover modal can close slowly even though both covers were already saved;
-    // retrying would fail because「选择封面」is gone, so accept if both slots are confirmed applied.
+    // Under heavy host load the cover modal can close slowly even though cover slots were already saved
+    // (true for both dual-cover and vertical-only uploads); retrying would fail because「选择封面」is gone.
     if (
       error?.message === COVER_NOT_CLOSED &&
-      horizontalPath &&
       (await page.waitForFunction(domCoversApplied, undefined, { timeout: 8000 }).then(
         () => true,
         () => false,

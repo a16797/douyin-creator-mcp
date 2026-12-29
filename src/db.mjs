@@ -2634,7 +2634,7 @@ export function openDb(dbPath = getDbPath(), opts = {}) {
 
   const sqlite = new DatabaseSync(target);
   if (target !== ":memory:") {
-    sqlite.exec("PRAGMA journal_mode = WAL;");
+    sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = 67108864;");
   }
   sqlite.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -32768;");
   sqlite.exec(SCHEMA_SQL);
@@ -2646,6 +2646,14 @@ export function openDb(dbPath = getDbPath(), opts = {}) {
   ensureColumn(sqlite, "publish_tasks", "next_retry_at", "TEXT DEFAULT ''");
   ensureColumn(sqlite, "sync_state", "sync_run_id", "TEXT DEFAULT ''");
   ensureColumn(sqlite, "sync_state", "sync_owner_pid", "INTEGER DEFAULT 0");
+
+  if (target !== ":memory:") {
+    try {
+      sqlite.exec("PRAGMA wal_checkpoint(PASSIVE);");
+    } catch {
+      // Non-blocking best-effort checkpoint on startup.
+    }
+  }
 
   return new DouyinHubDb(target, sqlite, opts);
 }

@@ -31,6 +31,82 @@ import { runEgoModuleSubprocess } from "../ego/subprocess.mjs";
 
 export const PUBLISH_RUNS_DIR = "publish-runs";
 export const SUBMIT_SENTINEL_NAME = "submitting-sentinel.json";
+export const DEFAULT_PUBLISH_RUNS_RETENTION_DAYS = 7;
+export const DEFAULT_PUBLISH_RUNS_KEEP_MIN = 20;
+const PRUNE_INTERVAL_MS = 6 * 3600 * 1000;
+
+/**
+ * Prune expired `publish-runs/<runDir>` directories to bound long-running disk usage.
+ * Always keeps the newest `keepMinDirs` directories, anything within `retentionDays`,
+ * currently active run directories, and any directory holding a sentinel for a protected task.
+ */
+export function pruneOldPublishRuns(
+  runsDir,
+  {
+    retentionDays = DEFAULT_PUBLISH_RUNS_RETENTION_DAYS,
+    keepMinDirs = DEFAULT_PUBLISH_RUNS_KEEP_MIN,
+    protectedLocalIds = new Set(),
+    activeDirNames = new Set(),
+    nowMs = Date.now(),
+  } = {},
+) {
+  const result = { scanned: 0, removed: 0, skippedProtected: 0, kept: 0 };
+  if (!runsDir || !fs.existsSync(runsDir) || !(retentionDays > 0)) return result;
+  const cutoffMs = nowMs - retentionDays * 24 * 3600 * 1000;
+  let entries;
+  try {
+    entries = fs.readdirSync(runsDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+  } catch {
+    return result;
+  }
+  const dirs = [];
+  for (const e of entries) {
+    const full = path.join(runsDir, e.name);
+    try {
+      dirs.push({ name: e.name, full, mtimeMs: fs.statSync(full).mtimeMs });
+    } catch {
+      // ignore vanished directory
+    }
+  }
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  result.scanned = dirs.length;
+
+  const prot = protectedLocalIds instanceof Set ? protectedLocalIds : new Set(protectedLocalIds || []);
+  const active = activeDirNames instanceof Set ? activeDirNames : new Set(activeDirNames || []);
+
+  const hasProtectedSentinel = (dirPath) => {
+    try {
+      for (const sub of fs.readdirSync(dirPath, { withFileTypes: true })) {
+        if (!sub.isDirectory()) continue;
+        if (fs.existsSync(path.join(dirPath, sub.name, SUBMIT_SENTINEL_NAME)) && prot.has(sub.name)) {
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  for (let i = 0; i < dirs.length; i += 1) {
+    const d = dirs[i];
+    if (i < keepMinDirs || d.mtimeMs >= cutoffMs || active.has(d.name)) {
+      result.kept += 1;
+      continue;
+    }
+    if (hasProtectedSentinel(d.full)) {
+      result.skippedProtected += 1;
+      continue;
+    }
+    try {
+      fs.rmSync(d.full, { recursive: true, force: true });
+      result.removed += 1;
+    } catch {
+      result.skippedProtected += 1;
+    }
+  }
+  return result;
+}
 
 const RESULT_PREFIX = "DOUYIN_MCP_EGO_RESULT:";
 const AWEME_ID_RE = /^\d{15,22}$/;
@@ -1179,6 +1255,7 @@ export function createPublishWorker({
   async function executeSlot(slotId, { blockingPacing = true } = {}) {
     let progressTimer = null;
     let claimedUid = "";
+    let activeRunDirName = "";
 
     try {
       const pause = readPublishPause(resolvedWorkDir);
@@ -1263,6 +1340,8 @@ export function createPublishWorker({
       }
 
       const runDir = getRunDir(claimed);
+      activeRunDirName = path.basename(runDir);
+      activeRunDirNames.add(activeRunDirName);
       fs.mkdirSync(runDir, { recursive: true });
       const progressFile = path.join(runDir, "progress.jsonl");
       fs.writeFileSync(progressFile, "", "utf8");
@@ -1524,6 +1603,7 @@ export function createPublishWorker({
 
       stats.batchesRun += 1;
       stats.lastBatchAt = formatIsoInTimezone(new Date(nowMsFn()), timezone);
+      if (stats.batchesRun % 20 === 0) maybePruneRuns(false);
       if (batchResult && !batchResult.ok && !runnerError) {
         stats.lastError =
           batchResult.freezeReason || batchResult.error || batchResult.status || null;
@@ -1548,6 +1628,9 @@ export function createPublishWorker({
       if (progressTimer) {
         clearInterval(progressTimer);
         progressTimer = null;
+      }
+      if (activeRunDirName) {
+        activeRunDirNames.delete(activeRunDirName);
       }
       activeBatches.delete(slotId);
       if (claimedUid) {
@@ -1694,10 +1777,54 @@ export function createPublishWorker({
     return true;
   }
 
+  const activeRunDirNames = new Set();
+  let lastPruneAtMs = 0;
+
+  function maybePruneRuns(force = false) {
+    const now = nowMsFn();
+    if (!force && now - lastPruneAtMs < PRUNE_INTERVAL_MS) return;
+    lastPruneAtMs = now;
+    try {
+      const prot = new Set();
+      if (typeof db.listPublishTasks === "function") {
+        const res = db.listPublishTasks({ page: 1, pageSize: 500 });
+        const rows = Array.isArray(res) ? res : res?.items || res?.list || [];
+        for (const t of rows) {
+          const st = toCleanString(t?.status);
+          const sc = toCleanString(t?.statusCode ?? t?.status_code);
+          const cat = toCleanString(t?.errorCategory ?? t?.error_category);
+          const fr = toCleanString(t?.failReason ?? t?.fail_reason);
+          if (
+            sc === "1" ||
+            st === "发布中" ||
+            cat === "EGO_SUBMIT_STATE_UNKNOWN" ||
+            fr.includes("EGO_SUBMIT_STATE_UNKNOWN") ||
+            fr.includes("DAEMON_RESTART_ORPHAN")
+          ) {
+            const lid = getTaskLocalId(t);
+            if (lid) {
+              prot.add(lid);
+              prot.add(safeSlug(lid));
+            }
+          }
+        }
+      }
+      const pr = pruneOldPublishRuns(path.join(resolvedWorkDir, PUBLISH_RUNS_DIR), {
+        protectedLocalIds: prot,
+        activeDirNames: activeRunDirNames,
+        nowMs: now,
+      });
+      if (pr.removed > 0) log("INFO", `Pruned ${pr.removed} expired publish-runs dir(s)`, pr);
+    } catch {
+      // Best-effort pruning must never interrupt publishing.
+    }
+  }
+
   return {
     start() {
       if (!running) {
         running = true;
+        maybePruneRuns(true);
         scheduleNext(0);
       }
       return getStatus();
